@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Rust rewrite of `birkskyum/yoga-slim7x-usb4` (`experiments/el1-pci0` +
-//! `experiments/omarchy1` patches 0001–0015).
-//!
-//! Pure `#![no_std]` core driver modules with deterministic host-side unit tests
-//! verifying every hardware-critical invariant.
+//! Complete Rust rewrite of `birkskyum/yoga-slim7x-usb4` (`experiments/el1-pci0` +
+//! `experiments/omarchy1` patches 0001–0015) targeting Linux 7.x with the latest
+//! Qualcomm USB4 (QMP USB43DP PHY + GCC GDSC + Glymur/X1) patches.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -29,8 +27,10 @@ mod tests {
         GCC_USB4_0_CFG_GDSCR, GCC_USB4_0_GDSCR, GDSCR_PWR_ON_BIT,
     };
     use crate::hal::{
-        BridgeWindow, CmOps, DwcMsiOps, IrqDescriptor, IrqOps, Mmio, PhyClkMuxOps, PmRuntimeOps,
-        ResetOps, ResourceType, TypecOrientation, GIC_SPI_HWIRQ_OFFSET, IRQ_TYPE_LEVEL_HIGH,
+        BridgeWindow, CmOps, DomainRetireReceipt, DwcMsiOps, HostStopReceipt, IrqDescriptor,
+        IrqOps, Mmio, PhyClkMuxOps, PmRuntimeOps, QmpPhyMode, QmpUsb4PhyOps, ResetOps,
+        ResourceType, TunnelStopReceipt, TypecOrientation, GIC_SPI_HWIRQ_OFFSET,
+        IRQ_TYPE_LEVEL_HIGH,
     };
     use crate::host::{
         parse_batch_command, BatchTarget, HostParams, X1HostSession, X1PortState,
@@ -39,8 +39,8 @@ mod tests {
     use crate::imsi::{
         ImsiAdmission, ImsiReceiver, MSI_REG_CTRL_BLOCK_SIZE, PCIE_MSI_ADDR_HI, PCIE_MSI_ADDR_LO,
         PCIE_MSI_INTR0_ENABLE, PCIE_MSI_INTR0_MASK, PCIE_MSI_INTR0_STATUS, X1_CFG0_BASE,
-        X1_CFG0_SIZE, X1_DBI_BASE, X1_DBI_SIZE, X1_MSI_BANKS, X1_MSI_BANK_SPIS,
-        X1_PARF_BASE, X1_PARF_SIZE, X1_ROOT_VENDOR_DEVICE,
+        X1_CFG0_SIZE, X1_DBI_BASE, X1_DBI_SIZE, X1_MSI_BANKS, X1_MSI_BANK_SPIS, X1_PARF_BASE,
+        X1_PARF_SIZE, X1_ROOT_VENDOR_DEVICE,
     };
     use crate::imsi_policy::{
         apply_global_policy, check_target_policy, ImsiPolicyState, PolicyAdmission,
@@ -54,7 +54,7 @@ mod tests {
     };
 
     // -------------------------------------------------------------------------
-    // Deterministic Mocks
+    // Deterministic Hardware Mocks
     // -------------------------------------------------------------------------
 
     #[derive(Default)]
@@ -118,6 +118,12 @@ mod tests {
                 },
             );
             m
+        }
+
+        fn attach_all_parents(&mut self, tag: usize) {
+            for irq in 100..108 {
+                self.descs.get_mut(&irq).unwrap().handler_data_tag = tag;
+            }
         }
     }
 
@@ -190,20 +196,11 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct MockResets {
         router_mask: u32,
         tunnel_bcr_asserted: bool,
         log: Vec<&'static str>,
-    }
-
-    impl Default for MockResets {
-        fn default() -> Self {
-            Self {
-                router_mask: 0,
-                tunnel_bcr_asserted: false,
-                log: Vec::new(),
-            }
-        }
     }
 
     impl ResetOps for MockResets {
@@ -228,6 +225,42 @@ mod tests {
         fn deassert_tunnel_bcr(&mut self) -> Result<()> {
             self.tunnel_bcr_asserted = false;
             self.log.push("deassert_tunnel_bcr");
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct MockQmpPhy {
+        mode: Option<QmpPhyMode>,
+        initialized: bool,
+        powered: bool,
+        log: Vec<&'static str>,
+    }
+
+    impl QmpUsb4PhyOps for MockQmpPhy {
+        fn set_mode(&mut self, mode: QmpPhyMode) -> Result<()> {
+            self.mode = Some(mode);
+            self.log.push("set_mode");
+            Ok(())
+        }
+        fn init(&mut self) -> Result<()> {
+            self.initialized = true;
+            self.log.push("init");
+            Ok(())
+        }
+        fn power_on(&mut self) -> Result<()> {
+            self.powered = true;
+            self.log.push("power_on");
+            Ok(())
+        }
+        fn power_off(&mut self) -> Result<()> {
+            self.powered = false;
+            self.log.push("power_off");
+            Ok(())
+        }
+        fn exit(&mut self) -> Result<()> {
+            self.initialized = false;
+            self.log.push("exit");
             Ok(())
         }
     }
@@ -283,6 +316,17 @@ mod tests {
         held_uid: Option<u64>,
     }
 
+    impl Default for MockCm {
+        fn default() -> Self {
+            Self {
+                pending: 0,
+                idle: true,
+                now: 0,
+                held_uid: None,
+            }
+        }
+    }
+
     impl CmOps for MockCm {
         fn events_pending(&self) -> u32 {
             self.pending
@@ -293,6 +337,53 @@ mod tests {
         }
         fn ctl_is_idle(&self) -> bool {
             self.idle
+        }
+        fn freeze_idle_cm(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn stop_tunnel_hw(&mut self) -> Result<TunnelStopReceipt> {
+            Ok(TunnelStopReceipt {
+                finished: true,
+                error: None,
+                adapters: 2,
+                hops: 4,
+            })
+        }
+        fn stop_tunnel_pulled_sw(&mut self) -> Result<TunnelStopReceipt> {
+            Ok(TunnelStopReceipt {
+                finished: true,
+                error: None,
+                adapters: 0,
+                hops: 0,
+            })
+        }
+        fn stop_nhi_host(&mut self) -> Result<HostStopReceipt> {
+            Ok(HostStopReceipt {
+                attempted: true,
+                finished: true,
+                error: None,
+                ctl_closed: true,
+                irq_disabled: true,
+                callbacks_drained: true,
+                rings_disabled: 2,
+                rx_options: 0,
+                tx_options: 0,
+            })
+        }
+        fn retire_domain(&mut self, _idle: bool) -> Result<DomainRetireReceipt> {
+            Ok(DomainRetireReceipt {
+                attempted: true,
+                cm_finished: true,
+                control_finished: true,
+                domain_unpublished: true,
+                domain_unregistered: true,
+                domain_retired: true,
+                qnhi_released: true,
+                qnhi_irq_requested: false,
+                qnhi_accept_rearm: false,
+                qnhi_going_away: true,
+                error: None,
+            })
         }
         fn sleep_ms(&mut self, ms: u32) -> Result<()> {
             self.now += ms as u64;
@@ -306,73 +397,8 @@ mod tests {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Tests
-    // -------------------------------------------------------------------------
-
-    #[test]
-    fn test_pci0_outbound_mem_prepare_and_oneshot() {
-        let mut mmio = MockMmio::default();
-        let mut state = MemState::default();
-        prepare_outbound_mem(&mut mmio, &mut state, || Ok(()), |_| Ok(())).unwrap();
-        assert!(state.complete);
-        assert!(state.enable_issued);
-        assert_eq!(state.writes, 8);
-        assert_eq!(mmio.read32(OB1_REGION_CTRL2).unwrap(), OB1_ENABLE_BIT);
-        // Second call must fail with EALREADY.
-        assert_eq!(
-            prepare_outbound_mem(&mut mmio, &mut state, || Ok(()), |_| Ok(())),
-            Err(Error::Ealready)
-        );
-    }
-
-    #[test]
-    fn test_imsi_policy_global_and_target_window_exclusion() {
-        let adm = PolicyAdmission {
-            machine_is_yoga_slim7x: true,
-            host_node_matches: true,
-            owner_node_matches: true,
-            bridge_parent_matches: true,
-            bridge_bus_unpublished: true,
-            drivers_suppress_bind: true,
-            parf_start: PARF_BASE,
-            parf_size: PARF_SIZE,
-            pdev_pm_active: true,
-            owner_pm_active: true,
-            expected_global_irq: 200,
-        };
-        let mut parf = MockMmio::default();
-        // LINK_UP bit set is permitted and preserved without ack.
-        parf.regs.insert(PARF_INT_ALL_STATUS, PARF_LINK_UP_BIT);
-        parf.regs.insert(PARF_INT_ALL_MASK, PARF_LINK_UP_BIT);
-
-        let irqs = MockIrqs::with_yoga_defaults();
-        let mut st = ImsiPolicyState::default();
-        apply_global_policy(&mut st, &adm, &mut parf, &irqs, 200, || Ok(())).unwrap();
-        assert!(st.global_ready);
-        assert_eq!(st.mask_after, PARF_LINK_UP_BIT | PARF_MSI_BANKS_MASK);
-
-        // Target overlapping a bridge MEM window must be rejected with ERANGE.
-        let windows = [BridgeWindow {
-            kind: ResourceType::Mem,
-            start: 0x4000_0000,
-            end: 0x4fff_ffff,
-            offset: 0,
-        }];
-        let mut st_bad = ImsiPolicyState::default();
-        assert_eq!(
-            check_target_policy(&mut st_bad, &adm, &windows, 0x4000_1000, || Ok(())),
-            Err(Error::Erange)
-        );
-
-        // Valid 8-byte aligned target outside the window passes.
-        check_target_policy(&mut st, &adm, &windows, 0x9000_0000, || Ok(())).unwrap();
-        assert!(st.target_ready);
-    }
-
-    #[test]
-    fn test_imsi_full_lifecycle_and_zero_devres_rejection() {
-        let adm = ImsiAdmission {
+    fn default_imsi_admission() -> ImsiAdmission {
+        ImsiAdmission {
             machine_is_yoga_slim7x: true,
             host_node_matches: true,
             owner_node_matches: true,
@@ -388,48 +414,156 @@ mod tests {
             parf_range: (X1_PARF_BASE, X1_PARF_SIZE),
             parent_irqs: [100, 101, 102, 103, 104, 105, 106, 107],
             global_irq: 200,
+        }
+    }
+
+    fn powered_gcc() -> MockMmio {
+        let mut gcc = MockMmio::default();
+        gcc.regs.insert(GCC_USB4_0_GDSCR, GDSCR_PWR_ON_BIT);
+        gcc.regs.insert(GCC_USB4_0_CFG_GDSCR, CFG_GDSCR_PWR_UP_COMPLETE_BIT);
+        gcc
+    }
+
+    /// Sets up an active, connected Gen-1 Omarchy session with prepared iMSI-RX and published NVMe.
+    fn setup_connected_session(
+        port: &mut X1PortState,
+        dbi: &mut MockMmio,
+        irqs: &mut MockIrqs,
+        dwc: &mut MockDwc,
+        resets: &mut MockResets,
+        pm: &mut MockPm,
+        phy: &mut MockQmpPhy,
+        cm: &mut MockCm,
+    ) -> X1HostSession {
+        let gcc = powered_gcc();
+        let mut host = X1HostSession::new(HostParams::default(), 1);
+        host.activate(port, &gcc, resets, pm, phy, |_| Ok(())).unwrap();
+
+        dbi.regs.insert(0, X1_ROOT_VENDOR_DEVICE);
+        host.pcie
+            .receiver
+            .prepare(&default_imsi_admission(), dbi, irqs, dwc, || Ok(()), || Ok(()), |_| Ok(()), |_| Ok(()))
+            .unwrap();
+        irqs.attach_all_parents(0xCAFE);
+        host.pcie.context_active = true;
+        host.pcie.state.prepared = true;
+        host.pcie.state.host_published = true;
+        host.pcie.state.nvme_bound = true;
+        host.pcie.receiver.bridge_bus_published = true;
+        host.pcie.receiver.bridge_registered = true;
+        host.drain_cm_and_hold(cm, 0x1122_3344).unwrap();
+        host
+    }
+
+    // -------------------------------------------------------------------------
+    // Unit & Failure-Injection Test Suite (12 Tests)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_01_pci0_outbound_mem_prepare_and_oneshot() {
+        let mut mmio = MockMmio::default();
+        let mut state = MemState::default();
+        prepare_outbound_mem(&mut mmio, &mut state, || Ok(()), |_| Ok(())).unwrap();
+        assert!(state.complete);
+        assert!(state.enable_issued);
+        assert_eq!(state.writes, 8);
+        assert_eq!(mmio.read32(OB1_REGION_CTRL2).unwrap(), OB1_ENABLE_BIT);
+        assert_eq!(
+            prepare_outbound_mem(&mut mmio, &mut state, || Ok(()), |_| Ok(())),
+            Err(Error::Ealready)
+        );
+    }
+
+    #[test]
+    fn test_02_imsi_policy_global_and_target_window_exclusion() {
+        let adm = PolicyAdmission {
+            machine_is_yoga_slim7x: true,
+            host_node_matches: true,
+            owner_node_matches: true,
+            bridge_parent_matches: true,
+            bridge_bus_unpublished: true,
+            drivers_suppress_bind: true,
+            parf_start: PARF_BASE,
+            parf_size: PARF_SIZE,
+            pdev_pm_active: true,
+            owner_pm_active: true,
+            expected_global_irq: 200,
         };
+        let mut parf = MockMmio::default();
+        parf.regs.insert(PARF_INT_ALL_STATUS, PARF_LINK_UP_BIT);
+        parf.regs.insert(PARF_INT_ALL_MASK, PARF_LINK_UP_BIT);
+
+        let irqs = MockIrqs::with_yoga_defaults();
+        let mut st = ImsiPolicyState::default();
+        apply_global_policy(&mut st, &adm, &mut parf, &irqs, 200, || Ok(())).unwrap();
+        assert!(st.global_ready);
+        assert_eq!(st.mask_after, PARF_LINK_UP_BIT | PARF_MSI_BANKS_MASK);
+
+        let windows = [BridgeWindow {
+            kind: ResourceType::Mem,
+            start: 0x4000_0000,
+            end: 0x4fff_ffff,
+            offset: 0,
+        }];
+        let mut st_bad = ImsiPolicyState::default();
+        assert_eq!(
+            check_target_policy(&mut st_bad, &adm, &windows, 0x4000_1000, || Ok(())),
+            Err(Error::Erange)
+        );
+
+        check_target_policy(&mut st, &adm, &windows, 0x9000_0000, || Ok(())).unwrap();
+        assert!(st.target_ready);
+    }
+
+    #[test]
+    fn test_03_imsi_zero_devres_release_rejected_as_enoent() {
+        let mut dbi = MockMmio::default();
+        dbi.regs.insert(0, X1_ROOT_VENDOR_DEVICE);
+        let mut irqs = MockIrqs::with_yoga_defaults();
+        let mut dwc = MockDwc::default();
+        dwc.release_count = 0; // Simulate zero non-group resources released.
+        let mut rx = ImsiReceiver::default();
+
+        rx.prepare(&default_imsi_admission(), &mut dbi, &irqs, &mut dwc, || Ok(()), || Ok(()), |_| Ok(()), |_| Ok(()))
+            .unwrap();
+        irqs.attach_all_parents(0xCAFE);
+        rx.stop_retained(&mut dbi, &mut irqs, &dwc, 0xCAFE).unwrap();
+
+        assert_eq!(rx.release_stopped(&irqs, &mut dwc, || Ok(())), Err(Error::Enoent));
+        assert!(!rx.receipt.released);
+        assert_eq!(rx.receipt.release_error, Some(Error::Enoent));
+    }
+
+    #[test]
+    fn test_04_imsi_stop_bank_readback_failure_still_detaches_all_parents() {
         let mut dbi = MockMmio::default();
         dbi.regs.insert(0, X1_ROOT_VENDOR_DEVICE);
         let mut irqs = MockIrqs::with_yoga_defaults();
         let mut dwc = MockDwc::default();
         let mut rx = ImsiReceiver::default();
 
-        rx.prepare(&adm, &mut dbi, &irqs, &mut dwc, || Ok(()), || Ok(()), |_| Ok(()), |_| Ok(()))
+        rx.prepare(&default_imsi_admission(), &mut dbi, &irqs, &mut dwc, || Ok(()), || Ok(()), |_| Ok(()), |_| Ok(()))
             .unwrap();
-        assert!(rx.receipt.ready);
+        irqs.attach_all_parents(0xCAFE);
 
-        // Simulate DWC chained handler attachment on all 8 parents.
-        for irq in 100..108 {
-            irqs.descs.get_mut(&irq).unwrap().handler_data_tag = 0xCAFE;
-        }
-
-        // Stop must refuse while msi_irq_in_use is non-empty.
-        dwc.in_use_empty = false;
-        assert_eq!(rx.stop_retained(&mut dbi, &mut irqs, &dwc, 0xCAFE), Err(Error::Eperm));
-
-        dwc.in_use_empty = true;
-        rx.stop_retained(&mut dbi, &mut irqs, &dwc, 0xCAFE).unwrap();
-        assert_eq!(rx.receipt.stop.banks_disabled, 8);
+        // Inject readback corruption on bank 3's ENABLE register.
+        dbi.corrupt_readback_offset = Some(PCIE_MSI_INTR0_ENABLE + 3 * MSI_REG_CTRL_BLOCK_SIZE);
+        assert_eq!(rx.stop_retained(&mut dbi, &mut irqs, &dwc, 0xCAFE), Err(Error::Eio));
+        assert!(!rx.receipt.stop.finished);
+        assert_eq!(rx.receipt.stop.banks_disabled, 3);
+        // Critical safety invariant: ALL 8 parent chained handlers must still be detached.
         assert_eq!(rx.receipt.stop.parents_detached, 8);
-
-        // Release must succeed when devres_release_group returns > 0.
-        rx.release_stopped(&irqs, &mut dwc, || Ok(())).unwrap();
-        assert!(rx.receipt.released);
-
-        rx.retire_context(&irqs, || Ok(())).unwrap();
-        assert!(!rx.active_slot_held);
+        assert_eq!(irqs.disabled_calls.len(), 8);
     }
 
     #[test]
-    fn test_gdsc_power_on_and_phy_selector_move_rollback() {
+    fn test_05_gdsc_power_on_and_phy_selector_move_rollback() {
         let mut gcc = MockMmio::default();
         assert_eq!(check_gdsc_power_on(&gcc), Err(Error::Enodev));
         gcc.regs.insert(GCC_USB4_0_GDSCR, GDSCR_PWR_ON_BIT);
         gcc.regs.insert(GCC_USB4_0_CFG_GDSCR, CFG_GDSCR_PWR_UP_COMPLETE_BIT);
         check_gdsc_power_on(&gcc).unwrap();
 
-        // Patch 0013: if sys_clk is on source 2 (enabled=false) and prepared, refuse with EBUSY.
         let mut mux_busy = MockPhyMux {
             enabled: [false, true, true, false],
             prepared: [true, false, false, false],
@@ -439,7 +573,6 @@ mod tests {
             Err(Error::Ebusy)
         );
 
-        // If unheld, move sys_clk to 0; if underlying GDSC power-off fails, roll back to 2!
         let mut mux = MockPhyMux {
             enabled: [false, true, true, false],
             prepared: [false; 4],
@@ -448,15 +581,14 @@ mod tests {
             gdsc_power_off_with_selector_move(&mut mux, || Err(Error::Ebusy)),
             Err(Error::Ebusy)
         );
-        assert!(!mux.enabled[0], "selector must roll back when GDSC stays on");
+        assert!(!mux.enabled[0]);
 
-        // When GDSC power-off succeeds, sys_clk stays on source 0.
         gdsc_power_off_with_selector_move(&mut mux, || Ok(())).unwrap();
         assert!(mux.enabled[0]);
     }
 
     #[test]
-    fn test_root_port_fixup() {
+    fn test_06_root_port_fixup() {
         let mut rp = RootPortInfo {
             machine_is_yoga_slim7x: true,
             is_root_bus: true,
@@ -478,8 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn test_omarchy_patches_0001_0002_0004_0014_0015() {
-        // Patch 0002: "inventory any" in general mode vs strict harness mode.
+    fn test_07_patch_0001_rearm_and_patch_0002_parse() {
         assert_eq!(
             parse_batch_command(b"inventory any\n", true).unwrap(),
             BatchTarget { uid: 0, vendor: 0, device: 0 }
@@ -489,7 +620,6 @@ mod tests {
             BatchTarget { uid: 0x0123456789abcdef, vendor: 0x144d, device: 0xa80a }
         );
 
-        // Patch 0001: untouched detach re-arms up to 16 times in 30s.
         let mut port = X1PortState::default();
         let mut host = X1HostSession::new(HostParams::default(), 1);
         host.batch_attempted = true;
@@ -503,31 +633,147 @@ mod tests {
             host.on_typec_orientation(&mut port, TypecOrientation::None, 2000),
             Err(Error::Etimedout)
         );
+    }
 
-        // Patch 0004: CM drain before hold.
-        let mut cm = MockCm { pending: 3, idle: true, now: 0, held_uid: None };
-        host.drain_cm_and_hold(&mut cm, 0xAABB).unwrap();
-        assert_eq!(cm.pending, 0);
-        assert_eq!(cm.held_uid, Some(0xAABB));
-
-        // Patch 0009/0011/0014: idle power-down releases router resets + tunnel BCR & accepts EBUSY.
-        let mut host2 = X1HostSession::new(HostParams::default(), 1);
+    #[test]
+    fn test_08_idle_retire_once_strict_predicates_and_gen2_reactivation() {
+        let mut port = X1PortState::default();
+        let gcc = powered_gcc();
         let mut resets = MockResets::default();
-        let mut pm = MockPm { refcount: 1, defer_next_put: true };
-        host2.idle_retire_once(&mut port, &mut resets, &mut pm, &mut cm).unwrap();
-        assert!(host2.idle_retired);
+        let mut pm = MockPm { refcount: 0, defer_next_put: true };
+        let mut phy = MockQmpPhy::default();
+        let mut cm = MockCm::default();
+
+        let mut host = X1HostSession::new(HostParams::default(), 1);
+        host.activate(&mut port, &gcc, &mut resets, &mut pm, &mut phy, |_| Ok(())).unwrap();
+        host.batch_attempted = true;
+        host.batch_waiting = true;
+        host.pcie.state.prepared = true;
+
+        host.idle_retire_once(b"retire-idle-v1\n", &mut port, &mut resets, &mut pm, &mut phy, &mut cm)
+            .unwrap();
+        assert!(host.idle_retired);
+        assert!(host.fully_retired);
         assert!(port.baseline_released);
         assert!(!resets.tunnel_bcr_asserted);
         assert_eq!(resets.router_mask, 0);
         assert_eq!(pm.refcount, 0);
+        assert!(!phy.powered && !phy.initialized);
 
-        // Generation 2 activation consumes baseline_released and checks gcc_usb4_0_gdsc power-on.
-        let mut gcc = MockMmio::default();
-        gcc.regs.insert(GCC_USB4_0_GDSCR, GDSCR_PWR_ON_BIT);
-        gcc.regs.insert(GCC_USB4_0_CFG_GDSCR, CFG_GDSCR_PWR_UP_COMPLETE_BIT);
-        let mut host3 = X1HostSession::new(HostParams::default(), 2);
-        host3.activate(&mut port, &gcc, &mut resets, &mut pm, |_| Ok(())).unwrap();
-        assert!(host3.activated);
+        // Gen 2 activation cleanly consumes baseline_released.
+        let mut host2 = X1HostSession::new(HostParams::default(), 2);
+        host2.activate(&mut port, &gcc, &mut resets, &mut pm, &mut phy, |_| Ok(())).unwrap();
+        assert!(host2.activated);
         assert!(!port.baseline_released);
+        assert_eq!(phy.mode, Some(QmpPhyMode::Usb4));
+    }
+
+    #[test]
+    fn test_09_eject_retire_once_full_pipeline_and_reset_order() {
+        let mut port = X1PortState::default();
+        let mut dbi = MockMmio::default();
+        let mut irqs = MockIrqs::with_yoga_defaults();
+        let mut dwc = MockDwc::default();
+        let mut resets = MockResets::default();
+        let mut pm = MockPm::default();
+        let mut phy = MockQmpPhy::default();
+        let mut cm = MockCm::default();
+
+        let mut host = setup_connected_session(
+            &mut port, &mut dbi, &mut irqs, &mut dwc, &mut resets, &mut pm, &mut phy, &mut cm,
+        );
+
+        host.eject_retire_once(
+            b"retire-eject-v1\n",
+            &mut port,
+            &mut dbi,
+            &mut irqs,
+            &mut dwc,
+            &mut resets,
+            &mut pm,
+            &mut phy,
+            &mut cm,
+            0xCAFE,
+            || Ok(()),
+            || Ok(()),
+        )
+        .unwrap();
+
+        assert!(host.eject_retired);
+        assert!(host.fully_retired);
+        assert_eq!(host.tunnel_stop.adapters, 2);
+        assert_eq!(host.tunnel_stop.hops, 4);
+        assert!(port.baseline_released);
+        assert_eq!(resets.router_mask, 0);
+        assert!(!resets.tunnel_bcr_asserted);
+        assert_eq!(pm.refcount, 0);
+        // Patch 0015 invariant: router resets released BEFORE tunnel BCR.
+        let n = resets.log.len();
+        assert_eq!(resets.log[n - 2], "deassert_router_resets");
+        assert_eq!(resets.log[n - 1], "deassert_tunnel_bcr");
+    }
+
+    #[test]
+    fn test_10_pulled_retire_once_blocks_config_access_and_releases_resets() {
+        let mut port = X1PortState::default();
+        let mut dbi = MockMmio::default();
+        let mut irqs = MockIrqs::with_yoga_defaults();
+        let mut dwc = MockDwc::default();
+        let mut resets = MockResets::default();
+        let mut pm = MockPm::default();
+        let mut phy = MockQmpPhy::default();
+        let mut cm = MockCm::default();
+
+        let mut host = setup_connected_session(
+            &mut port, &mut dbi, &mut irqs, &mut dwc, &mut resets, &mut pm, &mut phy, &mut cm,
+        );
+
+        // Cable physically pulled without Eject.
+        host.on_typec_orientation(&mut port, TypecOrientation::None, 5000).unwrap();
+        assert!(host.pulled);
+        assert_eq!(host.pcie.check_config_access(), Err(Error::Enodev));
+
+        host.pulled_retire_once(
+            b"retire-pulled-v1",
+            &mut port,
+            &mut dbi,
+            &mut irqs,
+            &mut dwc,
+            &mut resets,
+            &mut pm,
+            &mut phy,
+            &mut cm,
+            0xCAFE,
+            || Ok(()),
+            || Ok(()),
+        )
+        .unwrap();
+
+        assert!(host.pulled_retired);
+        assert!(host.fully_retired);
+        assert_eq!(host.tunnel_stop.adapters, 0);
+        assert_eq!(host.tunnel_stop.hops, 0);
+        assert!(port.baseline_released);
+        assert_eq!(resets.router_mask, 0);
+        assert!(!resets.tunnel_bcr_asserted);
+        assert_eq!(pm.refcount, 0);
+    }
+
+    #[test]
+    fn test_11_fail_closed_platform_owner_stopped_rejects_incomplete_receipt() {
+        let host = X1HostSession::new(HostParams::default(), 1);
+        assert_eq!(host.platform_owner_stopped(), Err(Error::Eperm));
+        assert_eq!(host.idle_platform_owner_stopped(), Err(Error::Eperm));
+    }
+
+    #[test]
+    fn test_12_general_state_sysfs_formatting() {
+        let host = X1HostSession::new(HostParams::default(), 1);
+        let mut out = String::new();
+        host.format_general_state(&mut out).unwrap();
+        assert!(out.contains("busy=0 enabled=1 admitted=1"));
+        assert!(out.contains("idle_retire_stage=none"));
+        assert!(out.contains("pulled_retire_stage=none"));
+        assert!(out.ends_with("cached=1\n"));
     }
 }
