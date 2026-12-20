@@ -5,3 +5,7 @@
 *.mod.c
 *.symvers
 *.order
+/Cargo.lock
+/linux-uwu-next/
+/build-router0/
+/stage1-*.txt

@@ -1,0 +1,19 @@
+name: Stage 1 Rust policy tests
+on:
+  push:
+    branches: [usb4-v0.2-stage1]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rust-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust core checks
+        run: |
+          cargo check --lib
+          cargo test --all-targets
+      - name: Script syntax
+        run: |
+          for script in scripts/*.sh; do bash -n "$script"; done

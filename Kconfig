@@ -2,9 +2,9 @@
 
 config USB4_QCOM_X1_YOGA_RS
 	tristate "Lenovo Yoga Slim 7x (X1E80100) USB4 EL1/Omarchy driver (Rust)"
-	depends on RUST && USB4 && PCI_MSI && ARCH_QCOM
+	depends on BROKEN && RUST && USB4 && PCI_MSI && ARCH_QCOM
 	help
-	  Experimental Rust-for-Linux rewrite of the Lenovo Yoga Slim 7x (83ED,
+	  Incomplete legacy Rust-for-Linux prototype of the Lenovo Yoga Slim 7x (83ED,
 	  Snapdragon X1E80100) USB4 router-0 bring-up driver, covering the EL1
 	  DesignWare iMSI-RX receiver, outbound PCI0 ATU window, Omarchy
 	  general NVMe lifecycle, gcc_usb4_0_gdsc PHY clock selector switching,

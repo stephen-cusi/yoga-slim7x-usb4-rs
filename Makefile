@@ -5,7 +5,8 @@
 KDIR ?= /lib/modules/$(shell uname -r)/build
 
 all:
-	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
+	@echo "No deployable Rust module in stage 1; use make test or scripts/build-kernel.sh."
+	@false
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean

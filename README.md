@@ -1,5 +1,24 @@
 # yoga-slim7x-usb4-rs
 
+## v0.2.0-alpha.1 / stage 1 (experimental)
+
+This branch is **not a deployable Rust kernel module**. The legacy kernel glue
+below is a prototype with incomplete HAL bindings. Do not load it on hardware.
+
+* `src/router.rs`: standalone Rust router transition policy with failure handling.
+* `src/firmware.rs`: no_std firmware validation before any MMIO copy.
+* `patches/0001-yoga-router0-bringup.patch`: single-port C reference-driver
+  bring-up against pinned Val Packett kernel, with protocol tunnels gated.
+* `scripts/prepare-kernel.sh`, `scripts/build-kernel.sh`: reproducible native
+  ARM64 test kernel preparation/build, **without installation**.
+* `scripts/collect-logs.sh`: read-only diagnostic collection.
+
+See [中文实机测试指南](docs/stage1-testing-zh.md). NVMe I/O is explicitly
+**not enabled in stage 1**. No changes are made to the existing bootloader or
+Windows partition. Do not install the old Rust glue described below.
+
+## Legacy v0.1 implementation (historical notes)
+
 > 作者：由 Gemini4neon 编写
 
 基于 [birkskyum/yoga-slim7x-usb4](https://github.com/birkskyum/yoga-slim7x-usb4) 最新实验代码（`experiments/el1-pci0` 与 `experiments/omarchy1` 补丁 0001–0015）重写的完整 `#![no_std]` **Rust for Linux** 驱动实现，面向搭载最新高通 USB4 补丁（Konrad Dybcio QMP USB43DP PHY `PHY_MODE_USB4`/`TBT`、高通 GCC `gcc_usb4_0_gdsc` 与 Glymur/X1 栈）的 Linux 7.x 内核。

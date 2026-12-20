@@ -1,0 +1,55 @@
+diff --git a/arch/arm64/boot/dts/qcom/x1e80100-lenovo-yoga-slim7x.dts b/arch/arm64/boot/dts/qcom/x1e80100-lenovo-yoga-slim7x.dts
+index a807744..a7fe116 100644
+--- a/arch/arm64/boot/dts/qcom/x1e80100-lenovo-yoga-slim7x.dts
++++ b/arch/arm64/boot/dts/qcom/x1e80100-lenovo-yoga-slim7x.dts
+@@ -947,6 +947,15 @@
+ 					remote-endpoint = <&pmic_glink_ss0_con_sbu_in>;
+ 				};
+ 			};
++
++			/* Experimental: route only the ss0 USB4 mux to router 0. */
++			port@3 {
++				reg = <3>;
++
++				retimer_ss0_usb4_in: endpoint {
++					remote-endpoint = <&usb4_0_mode_in>;
++				};
++			};
+ 		};
+ 	};
+ };
+@@ -1687,3 +1696,20 @@
+ &usb_1_ss2_qmpphy_out {
+ 	remote-endpoint = <&retimer_ss2_ss_in>;
+ };
++
++/* Stage 1: router and Type-C only; no PCIe root complex. */
++&usb4_router0 {
++	status = "okay";
++};
++
++&usb4_0_mode_in {
++	remote-endpoint = <&retimer_ss0_usb4_in>;
++};
++
++&usb4_0_pcie {
++	status = "disabled";
++};
++
++&usb4_router1 {
++	status = "disabled";
++};
+diff --git a/drivers/thunderbolt/tunnel.c b/drivers/thunderbolt/tunnel.c
+index b36fed0..8231a81 100644
+--- a/drivers/thunderbolt/tunnel.c
++++ b/drivers/thunderbolt/tunnel.c
+@@ -2274,6 +2274,9 @@ int tb_tunnel_activate(struct tb_tunnel *tunnel)
+ 	int res, i;
+ 
+ 	tb_tunnel_dbg(tunnel, "activating\n");
++	/* Stage 1: restore the RFC 12/15 tunnel gate for bring-up. */
++	if (!tb_tunnel_is_dma(tunnel))
++		return -EOPNOTSUPP;
+ 
+ 	/*
+ 	 * Make sure all paths are properly disabled before enabling

@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Kbuild integration for Rust-for-Linux (Linux 6.15+ / 7.x, CONFIG_RUST=y)
-# Place under drivers/thunderbolt/yoga_x1_rs/ or build out-of-tree against KDIR.
-
-obj-$(CONFIG_USB4_QCOM_X1_YOGA_RS) += yoga_slim7x_usb4.o
-
-# Pass --cfg kernel so src/lib.rs activates the Rust-for-Linux kernel::* glue.
-CFLAGS_yoga_slim7x_usb4.o :=
-RUSTFLAGS_yoga_slim7x_usb4.o := --cfg kernel
+# Legacy glue is intentionally not buildable in stage 1: incomplete HAL.
+# Do not advertise a functional module until probe, PM, NHI and IRQ
+# bindings are connected and compiled against the pinned kernel.
+ifneq ($(filter y m,$(CONFIG_USB4_QCOM_X1_YOGA_RS)),)
+$(error USB4_QCOM_X1_YOGA_RS is a legacy prototype; use scripts/build-kernel.sh for the stage-1 C reference)
+endif

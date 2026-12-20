@@ -7,6 +7,8 @@
 
 pub mod error;
 pub mod gdsc;
+pub mod firmware;
+pub mod router;
 pub mod hal;
 pub mod host;
 pub mod imsi;
