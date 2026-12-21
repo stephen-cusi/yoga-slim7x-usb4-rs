@@ -1,6 +1,6 @@
 [package]
 name = "yoga-slim7x-usb4-rs"
-version = "0.2.0-alpha.1"
+version = "0.2.0-alpha.2"
 edition = "2021"
 license = "GPL-2.0-only"
 description = "Rust for Linux rewrite of Lenovo Yoga Slim 7x (X1E80100) USB4 EL1 PCI0 iMSI-RX and Omarchy power-domain/sleep bring-up driver"

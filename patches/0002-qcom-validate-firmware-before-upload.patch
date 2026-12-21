@@ -1,0 +1,78 @@
+diff --git a/drivers/thunderbolt/qcom.c b/drivers/thunderbolt/qcom.c
+index cd6efd7..771b416 100644
+--- a/drivers/thunderbolt/qcom.c
++++ b/drivers/thunderbolt/qcom.c
+@@ -890,7 +890,7 @@ static int qcom_usb4_load_firmware(struct qcom_usb4 *qcusb4)
+ 	const struct firmware *fw __free(firmware) = NULL;
+ 	const u8 *data, *end;
+ 	const char *firmware_name;
+-	int ret;
++	int ret, pass;
+ 
+ 	ret = device_property_read_string(dev, "firmware-name", &firmware_name);
+ 	if (ret)
+@@ -904,36 +904,43 @@ static int qcom_usb4_load_firmware(struct qcom_usb4 *qcusb4)
+ 	 * The image is a sequence of { u32 offset; u32 size; u32 data[size]; } segments, with
+ 	 * the offset in bytes into the uC RAM and the size in dwords.
+ 	 */
+-	data = fw->data;
++	if (!fw->size)
++		return dev_err_probe(dev, -EINVAL, "Empty USB4 firmware\n");
++
+ 	end = fw->data + fw->size;
+ 
+-	while (data < end) {
+-		size_t seg_bytes, seg_end;
+-		u32 offset, seg_size;
++	/* Validate the entire immutable image before touching uC RAM. */
++	for (pass = 0; pass < 2; pass++) {
++		data = fw->data;
++		while (data < end) {
++			size_t seg_bytes, seg_end;
++			u32 offset, seg_size;
+ 
+-		if (end - data < 2 * sizeof(u32))
+-			return dev_err_probe(dev, -EINVAL, "Truncated firmware segment header\n");
++			if (end - data < 2 * sizeof(u32))
++				return dev_err_probe(dev, -EINVAL, "Truncated firmware segment header\n");
+ 
+-		offset = get_unaligned_le32(data);
+-		seg_size = get_unaligned_le32(data + sizeof(u32));
+-		data += 2 * sizeof(u32);
++			offset = get_unaligned_le32(data);
++			seg_size = get_unaligned_le32(data + sizeof(u32));
++			data += 2 * sizeof(u32);
+ 
+-		if (offset % sizeof(u32))
+-			return dev_err_probe(dev, -EINVAL,
+-					     "Firmware has a non-aligned segment, bailing out\n");
++			if (!seg_size || offset % sizeof(u32))
++				return dev_err_probe(dev, -EINVAL,
++						     "Firmware has an empty or non-aligned segment, bailing out\n");
+ 
+-		if (check_mul_overflow((size_t)seg_size, sizeof(u32), &seg_bytes) ||
+-		    seg_bytes > end - data)
+-			return dev_err_probe(dev, -EINVAL, "Segment references OOB data\n");
++			if (check_mul_overflow((size_t)seg_size, sizeof(u32), &seg_bytes) ||
++			    seg_bytes > end - data)
++				return dev_err_probe(dev, -EINVAL, "Segment references OOB data\n");
+ 
+-		if (check_add_overflow((size_t)offset, seg_bytes, &seg_end) ||
+-		    seg_end > qcusb4->uc_ram_size)
+-			return dev_err_probe(dev, -EINVAL,
+-					     "Firmware contains data outside uC RAM boundaries\n");
++			if (check_add_overflow((size_t)offset, seg_bytes, &seg_end) ||
++			    seg_end > qcusb4->uc_ram_size)
++				return dev_err_probe(dev, -EINVAL,
++						     "Firmware contains data outside uC RAM boundaries\n");
+ 
+-		memcpy_toio(qcusb4->uc_ram + offset, data, seg_bytes);
++			if (pass)
++				memcpy_toio(qcusb4->uc_ram + offset, data, seg_bytes);
+ 
+-		data += seg_bytes;
++			data += seg_bytes;
++		}
+ 	}
+ 
+ 	return qcom_usb4_setup_drom(qcusb4);

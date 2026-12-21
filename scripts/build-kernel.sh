@@ -31,6 +31,7 @@ fi
 "$SRC/scripts/config" --file "$OUT/.config" \
     --enable ARCH_QCOM --module USB4 --module USB4_QCOM \
     --disable PCIE_QCOM_USB4 --disable RUST \
+    --disable USB4_DEBUGFS_WRITE --disable USB4_DMA_TEST --disable USB4_STREAM \
     --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-yoga-usb4-stage1" \
     --set-str SYSTEM_TRUSTED_KEYS "" --set-str SYSTEM_REVOCATION_KEYS ""
 make -C "$SRC" O="$OUT" ARCH=arm64 olddefconfig

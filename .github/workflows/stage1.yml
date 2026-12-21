@@ -1,4 +1,4 @@
-name: Stage 1 Rust policy tests
+name: Stage 1 offline validation
 on:
   push:
     branches: [usb4-v0.2-stage1]
@@ -7,13 +7,29 @@ permissions:
   contents: read
 jobs:
   rust-policy:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - name: Rust core checks
         run: |
+          uname -m
           cargo check --lib
           cargo test --all-targets
       - name: Script syntax
         run: |
           for script in scripts/*.sh; do bash -n "$script"; done
+  kernel-compile:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev dwarves device-tree-compiler
+      - name: Compile pinned C reference objects and Yoga DTB (no boot)
+        run: bash scripts/check-kernel.sh

@@ -1,19 +1,26 @@
 # yoga-slim7x-usb4-rs
 
-## v0.2.0-alpha.1 / stage 1 (experimental)
+## v0.2.0-alpha.2 / stage 1 (experimental)
 
 This branch is **not a deployable Rust kernel module**. The legacy kernel glue
 below is a prototype with incomplete HAL bindings. Do not load it on hardware.
 
 * `src/router.rs`: standalone Rust router transition policy with failure handling.
-* `src/firmware.rs`: no_std firmware validation before any MMIO copy.
+* `src/firmware.rs`: bounded, non-overlapping records and a caller-provided
+  trusted SHA-256 digest before exposing validated data to an uploader.
+* `src/handoff.rs`: ticketed Router0 admission, USB/DP drain receipts and
+  quarantine on incomplete teardown; offline policy only.
+* `patches/0002-qcom-validate-firmware-before-upload.patch`: two-pass
+  structural validation in the pinned C reference driver.
+* `scripts/check-kernel.sh`: ARM64 compile-only smoke test for the C reference
+  objects and Yoga DTB; not a bootable image or a Rust module build.
 * `patches/0001-yoga-router0-bringup.patch`: single-port C reference-driver
   bring-up against pinned Val Packett kernel, with protocol tunnels gated.
 * `scripts/prepare-kernel.sh`, `scripts/build-kernel.sh`: reproducible native
   ARM64 test kernel preparation/build, **without installation**.
 * `scripts/collect-logs.sh`: read-only diagnostic collection.
 
-See [中文实机测试指南](docs/stage1-testing-zh.md). NVMe I/O is explicitly
+See [跨系统参考与离线开发记录](docs/mac-usb4-offline-zh.md) and [中文实机测试指南](docs/stage1-testing-zh.md). NVMe I/O is explicitly
 **not enabled in stage 1**. No changes are made to the existing bootloader or
 Windows partition. Do not install the old Rust glue described below.
 
@@ -45,7 +52,7 @@ cargo check --lib
 cargo test
 ```
 
-## 内核树编译（Linux 7.x + `CONFIG_RUST=y` + 高通 USB4 补丁）
+## 历史内核树编译说明（已禁用，不能部署）
 
 1. 将本目录放入内核树 `drivers/thunderbolt/yoga_x1_rs/` 并启用 `CONFIG_RUST=y`、`CONFIG_USB4_QCOM_X1_YOGA_RS=m`，或使用外部模块编译：
    ```sh

@@ -65,19 +65,24 @@ pub trait RouterBackend {
 pub struct Router {
     state: RouterState,
     desired: Option<LinkConfig>,
+    desired_generation: u64,
+    active_generation: u64,
 }
 
 impl Default for Router {
     fn default() -> Self {
-        Self { state: RouterState::Off, desired: None }
+        Self { state: RouterState::Off, desired: None, desired_generation: 0, active_generation: 0 }
     }
 }
 
 impl Router {
     pub fn state(&self) -> RouterState { self.state }
 
+    /// Submit a new attachment event, not a repeated polling sample. Identical
+    /// parameters can describe a different physical cable after a detach.
     pub fn set_desired(&mut self, desired: Option<LinkConfig>) -> Result<()> {
         if let Some(link) = desired { link.validate()?; }
+        self.desired_generation = self.desired_generation.checked_add(1).ok_or(Error::Erange)?;
         self.desired = desired;
         Ok(())
     }
@@ -104,7 +109,7 @@ impl Router {
         };
 
         if let AwakeState::Link(current) = awake {
-            if self.desired == Some(current) { return Ok(()); }
+            if self.desired == Some(current) && self.active_generation == self.desired_generation { return Ok(()); }
             let result = hw.stop_link();
             self.finish(result)?;
             self.state = RouterState::Awake(AwakeState::Idle);
@@ -113,6 +118,7 @@ impl Router {
             let result = hw.start_link(link);
             self.finish(result)?;
             self.state = RouterState::Awake(AwakeState::Link(link));
+            self.active_generation = self.desired_generation;
         }
         Ok(())
     }
@@ -148,7 +154,9 @@ impl Router {
         // A lost cable must not trigger re-training an old attachment.
         // A fresh mux callback can request the same link again.
         if let (AwakeState::Link(old), AwakeState::Idle) = (previous, actual) {
-            if self.desired == Some(old) { self.desired = None; }
+            if self.desired == Some(old) && self.active_generation == self.desired_generation {
+                self.desired = None;
+            }
         }
         // New Type-C events may have arrived during the sleep.
         self.reconcile(hw)
@@ -262,6 +270,31 @@ mod tests {
         r.resume(&mut hw).unwrap();
         assert_eq!(r.state(), RouterState::Awake(AwakeState::Idle));
         assert_eq!(hw.calls, ["probe", "start", "sleep", "resume"]);
+    }
+    #[test]
+    fn fresh_identical_attachment_during_sleep_is_not_discarded() {
+        let (mut r, mut hw) = (Router::default(), Mock::default());
+        r.probe(&mut hw).unwrap();
+        r.set_desired(Some(link())).unwrap();
+        r.reconcile(&mut hw).unwrap();
+        r.suspend(&mut hw).unwrap();
+        r.set_desired(None).unwrap();
+        r.set_desired(Some(link())).unwrap();
+        hw.gone = true;
+        r.resume(&mut hw).unwrap();
+        assert_eq!(r.state(), RouterState::Awake(AwakeState::Link(link())));
+        assert_eq!(hw.calls, ["probe", "start", "sleep", "resume", "start"]);
+    }
+    #[test]
+    fn fresh_identical_attachment_reconciles_old_link() {
+        let (mut r, mut hw) = (Router::default(), Mock::default());
+        r.probe(&mut hw).unwrap();
+        r.set_desired(Some(link())).unwrap();
+        r.reconcile(&mut hw).unwrap();
+        r.set_desired(None).unwrap();
+        r.set_desired(Some(link())).unwrap();
+        r.reconcile(&mut hw).unwrap();
+        assert_eq!(hw.calls, ["probe", "start", "stop", "start"]);
     }
     #[test]
     fn rejects_gen4_on_hamoa() {

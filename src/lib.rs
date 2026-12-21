@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Complete Rust rewrite of `birkskyum/yoga-slim7x-usb4` (`experiments/el1-pci0` +
+//! Experimental offline Rust policies inspired by `birkskyum/yoga-slim7x-usb4` (`experiments/el1-pci0` +
 //! `experiments/omarchy1` patches 0001–0015) targeting Linux 7.x with the latest
 //! Qualcomm USB4 (QMP USB43DP PHY + GCC GDSC + Glymur/X1) patches.
 
@@ -8,6 +8,7 @@
 pub mod error;
 pub mod gdsc;
 pub mod firmware;
+pub mod handoff;
 pub mod router;
 pub mod hal;
 pub mod host;
