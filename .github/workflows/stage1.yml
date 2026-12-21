@@ -33,3 +33,21 @@ jobs:
           sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev dwarves device-tree-compiler
       - name: Compile pinned C reference objects and Yoga DTB (no boot)
         run: bash scripts/check-kernel.sh
+  kernel-rust-link:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: "1.96.0"
+      LIBCLANG_PATH: /usr/lib/llvm-18/lib
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust-for-Linux toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev dwarves clang-18 llvm-18 lld-18 libclang-18-dev
+          rustup toolchain install 1.96.0 --profile minimal --component rust-src
+          cargo install --locked bindgen-cli --version 0.72.1
+          rustc --version
+          bindgen --version
+      - name: Compile and relocatably link real ARM64 C/Rust driver
+        run: bash scripts/check-kernel-rust.sh

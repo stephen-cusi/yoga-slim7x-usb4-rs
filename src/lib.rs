@@ -8,6 +8,7 @@
 pub mod error;
 pub mod gdsc;
 pub mod firmware;
+pub mod kernel_abi;
 pub mod handoff;
 pub mod router;
 pub mod hal;
@@ -17,8 +18,8 @@ pub mod imsi_policy;
 pub mod pci0_mem;
 pub mod pcie;
 
-#[cfg(kernel)]
-pub mod kernel_module;
+// Legacy kernel_module.rs is intentionally excluded.
+// Kbuild uses kernel/qcom_rust.rs with the real C reference driver.
 
 #[cfg(test)]
 mod tests {

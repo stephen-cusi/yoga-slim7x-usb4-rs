@@ -1,0 +1,146 @@
+diff --git a/drivers/thunderbolt/Kconfig b/drivers/thunderbolt/Kconfig
+index 94654d3..05d8d67 100644
+--- a/drivers/thunderbolt/Kconfig
++++ b/drivers/thunderbolt/Kconfig
+@@ -77,6 +77,15 @@ config USB4_QCOM
+ 	  To compile the driver as a module, choose M here. The module
+ 	  will be called thunderbolt_qcom.
+ 
++config USB4_QCOM_RUST_GUARDS
++	bool "Experimental Rust guards for Qualcomm USB4"
++	depends on USB4_QCOM && RUST
++	default n
++	help
++	  Compile Rust firmware and event-ring admission checks into
++	  thunderbolt_qcom. The C driver retains all device and resource
++	  ownership. This experimental option has not been hardware tested.
++
+ config USB4_STREAM
+ 	tristate "Stream data over Thunderbolt/USB4 cable"
+ 	depends on USB4_CONFIGFS
+diff --git a/drivers/thunderbolt/Makefile b/drivers/thunderbolt/Makefile
+index 3addf24..311b73c 100644
+--- a/drivers/thunderbolt/Makefile
++++ b/drivers/thunderbolt/Makefile
+@@ -11,7 +11,8 @@ thunderbolt-$(CONFIG_USB4_CONFIGFS) += configfs.o
+ thunderbolt-${CONFIG_USB4_KUNIT_TEST} += test.o
+ CFLAGS_test.o += $(DISABLE_STRUCTLEAK_PLUGIN)
+ 
+-thunderbolt_qcom-objs := qcom.o
++thunderbolt_qcom-y := qcom.o
++thunderbolt_qcom-$(CONFIG_USB4_QCOM_RUST_GUARDS) += qcom_rust.o
+ obj-${CONFIG_USB4_QCOM} += thunderbolt_qcom.o
+ 
+ thunderbolt_dma_test-${CONFIG_USB4_DMA_TEST} += dma_test.o
+diff --git a/drivers/thunderbolt/qcom.c b/drivers/thunderbolt/qcom.c
+index 771b416..883207d 100644
+--- a/drivers/thunderbolt/qcom.c
++++ b/drivers/thunderbolt/qcom.c
+@@ -46,6 +46,14 @@
+ #include "qcom.h"
+ #include "tb.h"
+ 
++#ifdef CONFIG_USB4_QCOM_RUST_GUARDS
++/* Internal C ABI; linked into the same module, not exported. */
++int qcom_yoga_rust_check_firmware(const u8 *data, size_t len, size_t ram_size);
++u32 qcom_yoga_rust_ring_size(size_t ram_size, u32 data_off, u16 total_entries,
++			    u16 entry_size, u32 header_size, u32 min_entry_size, u32 buf_limit);
++int qcom_yoga_rust_ring_pending(u16 total, u32 old, u32 new);
++#endif
++
+ /*
+  * The router's operational ability is directly tied to the mode and power state of the QMPPHY
+  * (and thus to cable presence). The router (transitively) sources its clocks from the PHY,
+@@ -352,6 +360,14 @@ static void qcom_usb4_fw_clear_irq(struct qcom_usb4 *qcusb4)
+ static bool qcom_usb4_fw_event_ring_valid(struct qcom_usb4 *qcusb4, u32 data_off,
+ 					  u16 total_entries, u16 entry_size, u32 *ring_size)
+ {
++#ifdef CONFIG_USB4_QCOM_RUST_GUARDS
++	*ring_size = qcom_yoga_rust_ring_size(qcusb4->uc_ram_size, data_off,
++					    total_entries, entry_size,
++					    sizeof(struct qcom_usb4_fw_events),
++					    sizeof(struct qcom_usb4_fw_event),
++					    FW_EV_BUF_SIZE);
++	return *ring_size != 0;
++#else
+ 	u32 entries_size;
+ 
+ 	if (!total_entries || entry_size < sizeof(struct qcom_usb4_fw_event))
+@@ -367,10 +383,12 @@ static bool qcom_usb4_fw_event_ring_valid(struct qcom_usb4 *qcusb4, u32 data_off
+ 	if (*ring_size > FW_EV_BUF_SIZE)
+ 		return false;
+ 
+-	if (data_off > qcusb4->uc_ram_size - *ring_size)
++	if (*ring_size > qcusb4->uc_ram_size ||
++	    data_off > qcusb4->uc_ram_size - *ring_size)
+ 		return false;
+ 
+ 	return true;
++#endif
+ }
+ 
+ /*
+@@ -392,6 +410,7 @@ static irqreturn_t qcom_usb4_fw_irq_handler(int irq, void *data)
+ 	if (unlikely(!qcusb4->fw_ev_rb_base)) {
+ 		data_off = readl(qcusb4->uc_per + UC_PER_FW_INT_STATUS_SET);
+ 		if (!IS_ALIGNED(data_off, sizeof(u32)) ||
++		    qcusb4->uc_ram_size < sizeof(struct qcom_usb4_fw_events) ||
+ 		    data_off > qcusb4->uc_ram_size - sizeof(struct qcom_usb4_fw_events)) {
+ 			dev_err_ratelimited(qcusb4->nhi.dev,
+ 					    "Invalid FW event ring offset 0x%x\n",
+@@ -470,6 +489,9 @@ static irqreturn_t qcom_usb4_fw_irq_thread(int irq, void *data)
+ 	u16 num_new_entries, num_to_end;
+ 	void __iomem *entries;
+ 	u32 next_entry_index;
++#ifdef CONFIG_USB4_QCOM_RUST_GUARDS
++	int pending;
++#endif
+ 
+ 	if (!qcusb4->fw_ev_rb_base || !qcusb4->fw_ev_ring_size) {
+ 		qcom_usb4_fw_clear_irq(qcusb4);
+@@ -484,18 +506,27 @@ static irqreturn_t qcom_usb4_fw_irq_thread(int irq, void *data)
+ 
+ 	next_entry_index = readl(qcusb4->fw_ev_rb_base +
+ 				 offsetof(struct qcom_usb4_fw_events, next_entry_index));
+-	if (next_entry_index >= qcusb4->fw_ev_total_entry_num) {
++	if (next_entry_index >= qcusb4->fw_ev_total_entry_num ||
++	    qcusb4->next_fw_ev_idx >= qcusb4->fw_ev_total_entry_num) {
+ 		dev_err_ratelimited(dev, "Invalid FW event index %u/%u\n",
+ 				    next_entry_index, qcusb4->fw_ev_total_entry_num);
+ 		return IRQ_HANDLED;
+ 	}
+ 
+ 	/* Check for ringbuffer rollover */
++#ifdef CONFIG_USB4_QCOM_RUST_GUARDS
++	pending = qcom_yoga_rust_ring_pending(qcusb4->fw_ev_total_entry_num,
++					     qcusb4->next_fw_ev_idx, next_entry_index);
++	if (pending < 0)
++		return IRQ_HANDLED;
++	num_new_entries = pending;
++#else
+ 	if (next_entry_index < qcusb4->next_fw_ev_idx)
+ 		num_new_entries = qcusb4->fw_ev_total_entry_num - qcusb4->next_fw_ev_idx
+ 				  + next_entry_index;
+ 	else
+ 		num_new_entries = next_entry_index - qcusb4->next_fw_ev_idx;
++#endif
+ 
+ 	/* Grab the header and the new entries (wrapping around) from the uC's RAM */
+ 	memcpy_fromio(fw_events, qcusb4->fw_ev_rb_base, sizeof(*fw_events));
+@@ -900,6 +931,16 @@ static int qcom_usb4_load_firmware(struct qcom_usb4 *qcusb4)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "Couldn't get firmware\n");
+ 
++#ifdef CONFIG_USB4_QCOM_RUST_GUARDS
++	/* Strict image policy only on the intended machine. C retains upload. */
++	if (of_machine_is_compatible("lenovo,yoga-slim7x")) {
++		ret = qcom_yoga_rust_check_firmware(fw->data, fw->size,
++						   qcusb4->uc_ram_size);
++		if (ret)
++			return dev_err_probe(dev, ret, "Rust firmware preflight rejected image\n");
++	}
++#endif
++
+ 	/*
+ 	 * The image is a sequence of { u32 offset; u32 size; u32 data[size]; } segments, with
+ 	 * the offset in bytes into the uC RAM and the size in dwords.

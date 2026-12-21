@@ -1,13 +1,16 @@
 # yoga-slim7x-usb4-rs
 
-## v0.2.0-alpha.2 / stage 1 (experimental)
+## v0.2.0-alpha.3 / stage 1 (experimental)
 
-This branch is **not a deployable Rust kernel module**. The legacy kernel glue
+This branch is **not a deployable Rust kernel module**. Alpha.3 adds an optional
+mixed C/Rust Kbuild integration for firmware and IRQ event ring guards; see
+[内核接口集成](docs/kernel-rust-integration-zh.md). The C reference driver still owns hardware. The legacy kernel glue
 below is a prototype with incomplete HAL bindings. Do not load it on hardware.
 
 * `src/router.rs`: standalone Rust router transition policy with failure handling.
 * `src/firmware.rs`: bounded, non-overlapping records and a caller-provided
   trusted SHA-256 digest before exposing validated data to an uploader.
+* `src/kernel_abi.rs`: three C ABI guards used in the real C reference driver when explicitly enabled.
 * `src/handoff.rs`: ticketed Router0 admission, USB/DP drain receipts and
   quarantine on incomplete teardown; offline policy only.
 * `patches/0002-qcom-validate-firmware-before-upload.patch`: two-pass
